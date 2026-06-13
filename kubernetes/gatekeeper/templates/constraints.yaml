@@ -1,0 +1,216 @@
+# NIST CM-7: Least Functionality — OPA/Gatekeeper constraint templates
+# These templates define WHAT to check; constraints (below) define WHERE to enforce
+
+---
+# TEMPLATE 1: Block privileged containers
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sdenyprivileged
+  annotations:
+    nist-control: "CM-7, AC-6"
+    description: "Deny privileged containers — violates least-privilege principle"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sDenyPrivileged
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sdenyprivileged
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.securityContext.privileged == true
+          msg := sprintf("Container '%v' must not run as privileged", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.initContainers[_]
+          container.securityContext.privileged == true
+          msg := sprintf("Init container '%v' must not run as privileged", [container.name])
+        }
+
+---
+# TEMPLATE 2: Enforce approved image registry
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sapprovedregistry
+  annotations:
+    nist-control: "CM-7, SI-3"
+    description: "Only allow images from approved registries (Iron Bank pattern)"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sApprovedRegistry
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            registries:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sapprovedregistry
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          not starts_with_approved(container.image)
+          msg := sprintf("Container '%v' image '%v' is not from an approved registry. Approved: %v",
+            [container.name, container.image, input.parameters.registries])
+        }
+
+        starts_with_approved(image) {
+          registry := input.parameters.registries[_]
+          startswith(image, registry)
+        }
+
+---
+# TEMPLATE 3: Require resource limits
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequirelimits
+  annotations:
+    nist-control: "SC-6"
+    description: "All containers must declare CPU and memory limits"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireLimits
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequirelimits
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          not container.resources.limits.cpu
+          msg := sprintf("Container '%v' must set resources.limits.cpu", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          not container.resources.limits.memory
+          msg := sprintf("Container '%v' must set resources.limits.memory", [container.name])
+        }
+
+---
+# TEMPLATE 4: Block hostPath volume mounts
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8snohostpath
+  annotations:
+    nist-control: "CM-7, SC-39"
+    description: "Deny hostPath volumes — prevent host filesystem access"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sNoHostPath
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8snohostpath
+
+        violation[{"msg": msg}] {
+          volume := input.review.object.spec.volumes[_]
+          volume.hostPath
+          msg := sprintf("Volume '%v' uses hostPath which is not permitted", [volume.name])
+        }
+
+---
+# TEMPLATE 5: Require non-root user
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequirenonroot
+  annotations:
+    nist-control: "AC-6, CM-7"
+    description: "All containers must run as non-root (UID != 0)"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireNonRoot
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequirenonroot
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          not container.securityContext.runAsNonRoot
+          msg := sprintf("Container '%v' must set securityContext.runAsNonRoot: true", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.securityContext.runAsUser == 0
+          msg := sprintf("Container '%v' must not run as UID 0 (root)", [container.name])
+        }
+
+---
+# CONSTRAINTS: Apply templates to prod namespace
+
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sDenyPrivileged
+metadata:
+  name: deny-privileged-prod
+spec:
+  enforcementAction: deny
+  match:
+    namespaces: ["prod", "staging"]
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sApprovedRegistry
+metadata:
+  name: approved-registry-prod
+spec:
+  enforcementAction: deny
+  match:
+    namespaces: ["prod", "staging"]
+  parameters:
+    registries:
+      - "registry1.dso.mil"          # Iron Bank (DoD Platform One)
+      - "ghcr.io/your-org"           # Your org's GHCR
+      - "your-account.dkr.ecr.us-east-1.amazonaws.com"  # Your ECR
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireLimits
+metadata:
+  name: require-limits-all
+spec:
+  enforcementAction: deny
+  match:
+    namespaces: ["dev", "staging", "prod"]
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sNoHostPath
+metadata:
+  name: no-hostpath-all
+spec:
+  enforcementAction: deny
+  match:
+    namespaces: ["dev", "staging", "prod"]
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireNonRoot
+metadata:
+  name: require-nonroot-prod
+spec:
+  enforcementAction: deny
+  match:
+    namespaces: ["prod", "staging"]

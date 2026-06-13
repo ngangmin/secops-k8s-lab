@@ -1,0 +1,160 @@
+# NIST AC-4: Information Flow Enforcement
+# Zero-trust pod-to-pod networking: deny all by default, explicit allows only
+
+---
+# DENY ALL ingress and egress in prod by default
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: prod
+  annotations:
+    nist-control: "AC-4"
+    description: "Zero-trust baseline — deny all traffic unless explicitly permitted"
+spec:
+  podSelector: {}       # Applies to ALL pods in namespace
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# DENY ALL in dev (same pattern)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: dev
+  annotations:
+    nist-control: "AC-4"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# DENY ALL in staging
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: staging
+  annotations:
+    nist-control: "AC-4"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# ALLOW: sample-app pods accept ingress from ingress controller only
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-sample-app
+  namespace: prod
+  annotations:
+    nist-control: "AC-4"
+    description: "Explicit allow: ingress controller → sample-app only"
+spec:
+  podSelector:
+    matchLabels:
+      app: sample-app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+
+---
+# ALLOW: pods egress to kube-dns only (port 53)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: prod
+  annotations:
+    nist-control: "AC-4"
+    description: "Explicit allow: DNS resolution via kube-dns"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# ALLOW: monitoring namespace scrapes metrics from prod
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-scrape
+  namespace: prod
+  annotations:
+    nist-control: "AC-4, AU-12"
+    description: "Allow Prometheus to scrape metrics endpoints"
+spec:
+  podSelector:
+    matchLabels:
+      metrics: "true"    # Only pods opted-in to monitoring
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+
+---
+# ALLOW: Vault agent sidecar egress to secrets namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-vault-egress
+  namespace: prod
+  annotations:
+    nist-control: "AC-4, IA-5"
+    description: "Allow Vault agent to reach Vault server"
+spec:
+  podSelector:
+    matchLabels:
+      vault-agent: "true"
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: security
+          podSelector:
+            matchLabels:
+              app: vault
+      ports:
+        - protocol: TCP
+          port: 8200

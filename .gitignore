@@ -1,0 +1,43 @@
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform.lock.hcl
+crash.log
+override.tf
+override.tf.json
+
+# Secrets — never commit these
+*.pem
+*.key
+*.crt
+*.p12
+kubeconfig
+*kubeconfig*
+.env
+.env.*
+secrets.yaml
+*secret*.yaml
+
+# Cosign keys
+cosign.key
+cosign.pub
+
+# Pipeline artifacts (generated, not tracked)
+trivy-results.sarif
+inspec-results.json
+openscap-results.xml
+openscap-report.html
+sbom.spdx.json
+gitleaks-report.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp

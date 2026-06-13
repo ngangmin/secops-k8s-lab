@@ -1,0 +1,200 @@
+stages:
+  - lint
+  - scan
+  - test
+  - stig
+  - deploy
+
+variables:
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE/sample-app"
+  IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+  TRIVY_SEVERITY: "CRITICAL,HIGH"
+  KUBECONFIG: "$HOME/.kube/config"
+
+# ─────────────────────────────────────────
+# GATE 1: LINT
+# ─────────────────────────────────────────
+lint:terraform:
+  stage: lint
+  image: hashicorp/terraform:1.7
+  script:
+    - cd terraform/environments/dev
+    - terraform init -backend=false
+    - terraform fmt -check -recursive
+    - terraform validate
+  rules:
+    - changes:
+        - terraform/**/*
+
+lint:kubernetes:
+  stage: lint
+  image: garethr/kubeval:latest
+  script:
+    - find kubernetes/ -name "*.yaml" | xargs kubeval --strict
+  rules:
+    - changes:
+        - kubernetes/**/*
+
+lint:helm:
+  stage: lint
+  image: alpine/helm:3.14.0
+  script:
+    - helm lint helm-charts/sample-app/
+    - helm lint helm-charts/logging-sidecar/
+    - helm lint helm-charts/policy-enforcer/
+
+# ─────────────────────────────────────────
+# GATE 2: CONTAINER SECURITY SCAN
+# ─────────────────────────────────────────
+scan:container:
+  stage: scan
+  image: aquasec/trivy:latest
+  script:
+    - docker build -t $IMAGE_NAME:$IMAGE_TAG helm-charts/sample-app/
+    # Fail pipeline on CRITICAL or HIGH CVEs
+    - trivy image
+        --severity $TRIVY_SEVERITY
+        --exit-code 1
+        --format table
+        $IMAGE_NAME:$IMAGE_TAG
+    # Also generate SARIF report as artifact
+    - trivy image
+        --severity $TRIVY_SEVERITY
+        --format sarif
+        --output trivy-results.sarif
+        $IMAGE_NAME:$IMAGE_TAG
+  artifacts:
+    reports:
+      sast: trivy-results.sarif
+    paths:
+      - trivy-results.sarif
+    expire_in: 30 days
+
+scan:sbom:
+  stage: scan
+  image: anchore/syft:latest
+  script:
+    - syft $IMAGE_NAME:$IMAGE_TAG -o spdx-json > sbom.spdx.json
+    - echo "SBOM generated for $IMAGE_NAME:$IMAGE_TAG"
+  artifacts:
+    paths:
+      - sbom.spdx.json
+    expire_in: 90 days
+
+scan:secrets:
+  stage: scan
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --source . --report-format json --report-path gitleaks-report.json
+  artifacts:
+    paths:
+      - gitleaks-report.json
+    expire_in: 30 days
+  allow_failure: false
+
+# ─────────────────────────────────────────
+# GATE 3: FUNCTIONAL TESTS
+# ─────────────────────────────────────────
+test:helm-unittest:
+  stage: test
+  image: alpine/helm:3.14.0
+  before_script:
+    - helm plugin install https://github.com/helm-unittest/helm-unittest.git
+  script:
+    - helm unittest helm-charts/sample-app/
+    - helm unittest helm-charts/policy-enforcer/
+
+test:opa-policies:
+  stage: test
+  image: openpolicyagent/opa:latest
+  script:
+    - opa test kubernetes/gatekeeper/tests/ -v
+
+# ─────────────────────────────────────────
+# GATE 4: STIG COMPLIANCE
+# ─────────────────────────────────────────
+stig:inspec:
+  stage: stig
+  image: chef/inspec:latest
+  script:
+    # Run STIG profile against running container
+    - inspec exec pipeline/inspec-profiles/container-hardening/
+        --reporter cli json:inspec-results.json
+        --target docker://$IMAGE_NAME:$IMAGE_TAG
+    # Fail if any FAILED controls
+    - |
+      FAILED=$(jq '[.profiles[].controls[].results[] | select(.status=="failed")] | length' inspec-results.json)
+      if [ "$FAILED" -gt "0" ]; then
+        echo "STIG gate FAILED: $FAILED controls out of compliance"
+        exit 1
+      fi
+      echo "STIG gate PASSED"
+  artifacts:
+    paths:
+      - inspec-results.json
+    expire_in: 90 days
+
+stig:openscap:
+  stage: stig
+  image: complianceascode/content:latest
+  script:
+    - oscap xccdf eval
+        --profile xccdf_org.ssgproject.content_profile_stig
+        --results openscap-results.xml
+        --report openscap-report.html
+        /usr/share/xml/scap/ssg/content/ssg-rhel9-ds.xml || true
+    - echo "OpenSCAP report generated"
+  artifacts:
+    paths:
+      - openscap-results.xml
+      - openscap-report.html
+    expire_in: 90 days
+
+# ─────────────────────────────────────────
+# GATE 5: DEPLOY (main branch only)
+# ─────────────────────────────────────────
+deploy:sign-image:
+  stage: deploy
+  image: gcr.io/projectsigstore/cosign:latest
+  script:
+    # Push image to registry
+    - docker push $IMAGE_NAME:$IMAGE_TAG
+    # Sign with cosign keyless (Sigstore / OIDC)
+    - cosign sign --yes $IMAGE_NAME:$IMAGE_TAG
+    - echo "Image signed: $IMAGE_NAME:$IMAGE_TAG"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+deploy:dev:
+  stage: deploy
+  image: alpine/helm:3.14.0
+  environment:
+    name: dev
+  script:
+    # Verify image signature before deploying
+    - cosign verify $IMAGE_NAME:$IMAGE_TAG
+    - helm upgrade --install sample-app helm-charts/sample-app/
+        --namespace dev
+        --set image.tag=$IMAGE_TAG
+        --set image.repository=$IMAGE_NAME
+        --atomic
+        --timeout 5m
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+deploy:staging:
+  stage: deploy
+  image: alpine/helm:3.14.0
+  environment:
+    name: staging
+  script:
+    - cosign verify $IMAGE_NAME:$IMAGE_TAG
+    - helm upgrade --install sample-app helm-charts/sample-app/
+        --namespace staging
+        --set image.tag=$IMAGE_TAG
+        --set image.repository=$IMAGE_NAME
+        --atomic
+        --timeout 5m
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  when: manual
